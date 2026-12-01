@@ -63,7 +63,30 @@ _RUNTIME_HEADERS = (
 )
 
 _SKIP_INCLUDES = {'"math.h"', "<math.h>", '"float.h"', "<float.h>"}
-_LEN_PARAM_NAMES = ("n", "len", "length", "hop_len", "num_samples", "num_taps", "count", "size", "block_size")
+_SAFE_ANGLE_INCLUDES = {
+    "<stdint.h>",
+    "<stddef.h>",
+    "<stdbool.h>",
+    "<string.h>",
+    "<stdlib.h>",
+    "<stdio.h>",
+    "<limits.h>",
+    "<inttypes.h>",
+}
+_LEN_PARAM_NAMES = ("n", "len", "length", "hop_len", "num_samples", "num_taps", "count", "size", "block_size", "frames")
+_BAD_MACRO_RE = re.compile(r"\b(float|double|malloc|calloc|realloc|free)\b")
+
+
+def _filter_fixed_macros(macros: List[str]) -> List[str]:
+    return [m for m in macros if not _BAD_MACRO_RE.search(m)]
+
+
+def _include_ok_in_fixed(inc: str) -> bool:
+    if inc in _SKIP_INCLUDES:
+        return False
+    if inc.startswith('"'):
+        return True
+    return inc in _SAFE_ANGLE_INCLUDES
 
 
 @dataclass
@@ -179,11 +202,12 @@ class FixedCEmitter:
             '#include "ff_fixed.h"',
         ]
         for inc in hu.includes:
-            if inc not in _SKIP_INCLUDES:
+            if _include_ok_in_fixed(inc):
                 lines.append(f"#include {inc}")
-        if hu.macros:
+        safe_macros = _filter_fixed_macros(hu.macros)
+        if safe_macros:
             lines.append("")
-            lines.extend(hu.macros)
+            lines.extend(safe_macros)
         lines.append("")
 
         # Structs defined in this header
@@ -198,9 +222,9 @@ class FixedCEmitter:
         if hu.pointer_typedefs:
             lines.append("")
 
-        # Function prototypes declared in this header
+        # Function prototypes declared in this header (skip internal static helpers)
         for fn in self.project.functions.values():
-            if any(os.path.realpath(d) == os.path.realpath(hpath) for d in fn.declared_in):
+            if not fn.is_static and any(os.path.realpath(d) == os.path.realpath(hpath) for d in fn.declared_in):
                 lines.append(f"{self._emit_fn_signature(fn)};")
         lines.append("")
         lines.append(f"#endif /* {guard} */")
@@ -217,11 +241,12 @@ class FixedCEmitter:
             '#include "ff_simd.h"',
         ])
         for inc in tu.includes:
-            if inc not in _SKIP_INCLUDES:
+            if _include_ok_in_fixed(inc):
                 lines.append(f"#include {inc}")
-        if tu.macros:
+        safe_macros = _filter_fixed_macros(tu.macros)
+        if safe_macros:
             lines.append("")
-            lines.extend(tu.macros)
+            lines.extend(safe_macros)
         lines.append("")
 
         # Structs defined directly in this .c file
@@ -235,6 +260,16 @@ class FixedCEmitter:
             g = self.project.globals[gname]
             lines.append(self._emit_global(g))
         if tu.globals:
+            lines.append("")
+
+        # Forward declarations for all functions defined in this TU
+        has_fn_defs = False
+        for fname in tu.functions:
+            fn = self.project.functions[fname]
+            if fn.body is not None:
+                lines.append(f"{self._emit_fn_signature(fn)};")
+                has_fn_defs = True
+        if has_fn_defs:
             lines.append("")
 
         # Functions
@@ -252,7 +287,7 @@ class FixedCEmitter:
         comment = f" /* {q} */" if q is not None else ""
         if g.init is None:
             return f"{prefix}{decl};{comment}"
-        if q is not None:
+        if q is not None and g.ctype.ptr_depth == 0:
             if isinstance(g.init, InitListExpr):
                 elems = []
                 for el in g.init.elements:
@@ -297,7 +332,7 @@ class FixedCEmitter:
             comment = f" /* {q} */" if q is not None else ""
             if stmt.init is None:
                 return [f"{pad}{decl};{comment}"]
-            if q is not None:
+            if q is not None and stmt.ctype.ptr_depth == 0:
                 if isinstance(stmt.init, InitListExpr):
                     elems = []
                     for el in stmt.init.elements:
@@ -560,6 +595,13 @@ class FixedCEmitter:
             return self.plan.get_format(expr.target_id)
         if isinstance(expr, ArraySubscript):
             return self._resolve_array_q(expr.base)
+        if isinstance(expr, UnaryOp) and expr.op in ("++", "--", "&", "*"):
+            return self._resolve_array_q(expr.operand)
+        if isinstance(expr, BinaryOp) and expr.op in ("+", "-"):
+            if expr.lhs.ctype.is_float_ptr:
+                return self._resolve_array_q(expr.lhs)
+            if expr.rhs.ctype.is_float_ptr:
+                return self._resolve_array_q(expr.rhs)
         return self.plan.get_format(expr.node_id)
 
     def _emit_expr(self, expr: Expr, preferred_q: Optional[QFormat] = None) -> Tuple[str, Optional[QFormat]]:
@@ -793,7 +835,9 @@ class BridgeEmitter:
         return [
             fn
             for fn in self.project.functions.values()
-            if fn.body is not None and not fn.is_static
+            if fn.body is not None
+            and not fn.is_static
+            and not any(p.ctype.ptr_depth >= 2 for p in fn.params)
         ]
 
     def emit_redirect_header(self) -> str:
@@ -898,13 +942,15 @@ class BridgeEmitter:
                 if fld.ctype.is_float_scalar:
                     q = self.plan.get_format(fld.field_id)
                     lines.append(f"    dst->{fld.name} = ff_from_float_q{q.bits}((double)src->{fld.name}, {q.frac});")
-                elif fld.ctype.is_float_like and fld.ctype.array_size is not None:
+                elif fld.ctype.is_float_like and isinstance(fld.ctype.array_size, int):
                     q = self.plan.get_format(fld.field_id)
                     lines.append(f"    for (int _i = 0; _i < {fld.ctype.array_size}; _i++) {{")
                     lines.append(f"        dst->{fld.name}[_i] = ff_from_float_q{q.bits}((double)src->{fld.name}[_i], {q.frac});")
                     lines.append("    }")
+                elif fld.ctype.is_float_ptr:
+                    lines.append(f"    dst->{fld.name} = NULL;")
                 elif fld.ctype.is_struct and fld.ctype.ptr_depth == 0:
-                    if fld.ctype.array_size is not None:
+                    if isinstance(fld.ctype.array_size, int):
                         lines.append(f"    for (int _i = 0; _i < {fld.ctype.array_size}; _i++) {{")
                         lines.append(f"        ff_bridge_to_fixed_{fld.ctype.struct_name}(&src->{fld.name}[_i], &dst->{fld.name}[_i]);")
                         lines.append("    }")
@@ -912,7 +958,7 @@ class BridgeEmitter:
                         lines.append(f"    ff_bridge_to_fixed_{fld.ctype.struct_name}(&src->{fld.name}, &dst->{fld.name});")
                 elif fld.ctype.is_struct and fld.ctype.ptr_depth > 0:
                     lines.append(f"    dst->{fld.name} = ({fld.ctype.c_spelling()})src->{fld.name};")
-                elif fld.ctype.array_size is not None:
+                elif isinstance(fld.ctype.array_size, int):
                     lines.append(f"    memcpy(dst->{fld.name}, src->{fld.name}, sizeof(dst->{fld.name}));")
                 else:
                     lines.append(f"    dst->{fld.name} = src->{fld.name};")
@@ -924,15 +970,17 @@ class BridgeEmitter:
                 if fld.ctype.is_float_scalar:
                     q = self.plan.get_format(fld.field_id)
                     lines.append(f"    dst->{fld.name} = ({fld.ctype.base})ff_to_float((int64_t)src->{fld.name}, {q.frac});")
-                elif fld.ctype.is_float_like and fld.ctype.array_size is not None:
+                elif fld.ctype.is_float_like and isinstance(fld.ctype.array_size, int):
                     q = self.plan.get_format(fld.field_id)
                     lines.append(f"    for (int _i = 0; _i < {fld.ctype.array_size}; _i++) {{")
                     lines.append(
                         f"        dst->{fld.name}[_i] = ({fld.ctype.base})ff_to_float((int64_t)src->{fld.name}[_i], {q.frac});"
                     )
                     lines.append("    }")
+                elif fld.ctype.is_float_ptr:
+                    lines.append(f"    dst->{fld.name} = NULL;")
                 elif fld.ctype.is_struct and fld.ctype.ptr_depth == 0:
-                    if fld.ctype.array_size is not None:
+                    if isinstance(fld.ctype.array_size, int):
                         lines.append(f"    for (int _i = 0; _i < {fld.ctype.array_size}; _i++) {{")
                         lines.append(f"        ff_bridge_to_orig_{fld.ctype.struct_name}(&src->{fld.name}[_i], &dst->{fld.name}[_i]);")
                         lines.append("    }")
@@ -941,7 +989,7 @@ class BridgeEmitter:
                 elif fld.ctype.is_struct and fld.ctype.ptr_depth > 0:
                     stars = "*" * fld.ctype.ptr_depth
                     lines.append(f"    dst->{fld.name} = (FFOrig_{fld.ctype.struct_name} {stars})src->{fld.name};")
-                elif fld.ctype.array_size is not None:
+                elif isinstance(fld.ctype.array_size, int):
                     lines.append(f"    memcpy(dst->{fld.name}, src->{fld.name}, sizeof(dst->{fld.name}));")
                 else:
                     lines.append(f"    dst->{fld.name} = src->{fld.name};")
@@ -955,7 +1003,7 @@ class BridgeEmitter:
                     lines.append(
                         f"    ff_bridge_log_val((int64_t)s->{fld.name}, ff_to_float((int64_t)s->{fld.name}, {q.frac}));"
                     )
-                elif fld.ctype.is_float_like and fld.ctype.array_size is not None:
+                elif fld.ctype.is_float_like and isinstance(fld.ctype.array_size, int):
                     q = self.plan.get_format(fld.field_id)
                     lines.append(f"    for (int _i = 0; _i < {fld.ctype.array_size}; _i++) {{")
                     lines.append(
@@ -965,6 +1013,38 @@ class BridgeEmitter:
                 elif fld.ctype.is_struct and fld.ctype.ptr_depth == 0 and fld.ctype.array_size is None:
                     lines.append(f"    ff_bridge_log_struct_{fld.ctype.struct_name}(&s->{fld.name});")
             lines.append("}")
+            lines.append("")
+
+            if self._struct_has_float_ptr(tname):
+                lines.extend(
+                    [
+                        f"typedef struct {{ const void *key; {tname} *fx; }} FFShadow_{tname};",
+                        f"static FFShadow_{tname} g_ff_shadow_{tname}[16];",
+                        f"static {tname} *ff_bridge_shadow_{tname}(const void *key, int *is_new) {{",
+                        "    for (int _i = 0; _i < 16; _i++) {",
+                        f"        if (g_ff_shadow_{tname}[_i].key == key) {{",
+                        "            if (is_new) *is_new = 0;",
+                        f"            return g_ff_shadow_{tname}[_i].fx;",
+                        "        }",
+                        f"        if (g_ff_shadow_{tname}[_i].key == NULL) {{",
+                        f"            g_ff_shadow_{tname}[_i].key = key;",
+                        f"            g_ff_shadow_{tname}[_i].fx = ({tname} *)calloc(1, sizeof({tname}));",
+                        "            if (is_new) *is_new = 1;",
+                        f"            return g_ff_shadow_{tname}[_i].fx;",
+                        "        }",
+                        "    }",
+                        "    if (is_new) *is_new = 1;",
+                        f"    return ({tname} *)calloc(1, sizeof({tname}));",
+                        "}",
+                        "",
+                    ]
+                )
+
+        # Forward-declare exported fixed functions that had no header prototype (e.g. headerless .c files)
+        for fn in self._exported_functions():
+            if not fn.declared_in:
+                lines.append(f"{FixedCEmitter(self.project, self.plan)._emit_fn_signature(fn)};")
+        if any(not fn.declared_in for fn in self._exported_functions()):
             lines.append("")
 
         # Emit bridge wrappers for exported functions
@@ -1070,13 +1150,28 @@ class BridgeEmitter:
         walk_stmt(fn.body)
         return indexed, written
 
+    def _struct_has_float_ptr(self, sname: str, seen: Optional[Set[str]] = None) -> bool:
+        if seen is None:
+            seen = set()
+        if sname in seen or sname not in self.project.structs:
+            return False
+        seen.add(sname)
+        sdef = self.project.structs[sname]
+        for fld in sdef.fields:
+            if fld.ctype.is_float_ptr and fld.ctype.array_size is None:
+                return True
+            if fld.ctype.is_struct and fld.ctype.ptr_depth == 0 and fld.ctype.struct_name:
+                if self._struct_has_float_ptr(fld.ctype.struct_name, seen):
+                    return True
+        return False
+
     def _find_len_expr(self, fn: FunctionDef) -> str:
         for cand in _LEN_PARAM_NAMES:
             for p in fn.params:
                 if p.name == cand and not p.ctype.is_float_like and p.ctype.ptr_depth == 0:
                     return p.name
         for p in fn.params:
-            if p.ctype.base in ("int", "size_t", "unsigned int") and p.ctype.ptr_depth == 0:
+            if p.ctype.base in ("int", "size_t", "unsigned int", "unsigned long", "long") and p.ctype.ptr_depth == 0:
                 return p.name
         return "1"
 
@@ -1121,6 +1216,17 @@ class BridgeEmitter:
                         post_lines.append(f"        ff_bridge_to_orig_{sname}(&_fx_{p.name}[_i], &{p.name}[_i]);")
                         post_lines.append("    }")
                     free_lines.append(f"    free(_fx_{p.name});")
+                elif self._struct_has_float_ptr(sname):
+                    lines.append(f"    int _is_new_{p.name} = 0;")
+                    lines.append(
+                        f"    {sname} *_fx_{p.name} = ff_bridge_shadow_{sname}((const void *){p.name}, &_is_new_{p.name});"
+                    )
+                    lines.append(f"    if (_is_new_{p.name}) {{")
+                    lines.append(f"        ff_bridge_to_fixed_{sname}({p.name}, _fx_{p.name});")
+                    lines.append("    }")
+                    call_args.append(f"_fx_{p.name}")
+                    if not p.ctype.is_const:
+                        post_lines.append(f"    ff_bridge_to_orig_{sname}(_fx_{p.name}, {p.name});")
                 else:
                     lines.append(f"    {sname} _fx_{p.name};")
                     lines.append(f"    ff_bridge_to_fixed_{sname}({p.name}, &_fx_{p.name});")
@@ -1248,6 +1354,13 @@ class BridgeEmitter:
                 elif fld.ctype.is_struct and fld.ctype.ptr_depth == 0 and fld.ctype.array_size is None:
                     lines.append(f"    ff_ref_log_struct_{fld.ctype.struct_name}(&s->{fld.name});")
             lines.append("}")
+            lines.append("")
+
+        for fn in self._exported_functions():
+            if not fn.declared_in:
+                pstr = ", ".join(p.ctype.c_spelling(p.name) for p in fn.params) if fn.params else "void"
+                lines.append(f"{fn.return_type.c_spelling()} {fn.name}({pstr});")
+        if any(not fn.declared_in for fn in self._exported_functions()):
             lines.append("")
 
         for fn in self._exported_functions():

@@ -264,8 +264,19 @@ class _ProbeEmitter:
 
     def emit_tu(self, tu: TranslationUnit) -> str:
         lines: List[str] = ['#include "ff_probe_rt.h"']
+        real_tu = os.path.realpath(tu.path)
+        header_fns = [
+            fname
+            for fname in tu.functions
+            if fname in self.project.functions
+            and os.path.realpath(self.project.functions[fname].loc.file) != real_tu
+        ]
+        for fn_name in header_fns:
+            lines.append(f"#define {fn_name} __ff_orig_{fn_name}")
         for inc in tu.includes:
             lines.append(f"#include {inc}")
+        for fn_name in header_fns:
+            lines.append(f"#undef {fn_name}")
         for mac in tu.macros:
             lines.append(mac)
         lines.append("")
@@ -274,6 +285,15 @@ class _ProbeEmitter:
             g = self.project.globals[gname]
             lines.append(self._emit_global(g))
         if tu.globals:
+            lines.append("")
+
+        for fname in tu.functions:
+            fn = self.project.functions[fname]
+            if fn.body is not None:
+                prefix = "static " if fn.is_static else ""
+                pstr = ", ".join(p.ctype.c_spelling(p.name) for p in fn.params) if fn.params else "void"
+                lines.append(f"{prefix}{fn.return_type.c_spelling()} {fn.name}({pstr});")
+        if tu.functions:
             lines.append("")
 
         for fname in tu.functions:

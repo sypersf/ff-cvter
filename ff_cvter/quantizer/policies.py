@@ -73,6 +73,8 @@ class AudioMixedPolicy(QuantPolicy):
             return 32
         if ctx.role in ("struct_state", "math_expr", "return"):
             return 32
+        if ctx.role == "struct_array" and isinstance(ctx.ctype.array_size, int) and ctx.ctype.array_size <= 8:
+            return 32
         if ctx.role in ("signal_array", "struct_array", "coeff_const"):
             if ctx.role in ("signal_array", "struct_array") and ctx.peak_abs > 4.0:
                 return 32

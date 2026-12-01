@@ -120,7 +120,7 @@ def _root_ptr_symbol(expr: Expr) -> Optional[str]:
         return expr.target_id
     if isinstance(expr, CastExpr):
         return _root_ptr_symbol(expr.operand)
-    if isinstance(expr, UnaryOp) and expr.op == "&":
+    if isinstance(expr, UnaryOp) and expr.op in ("&", "++", "--", "*"):
         return _root_ptr_symbol(expr.operand)
     if isinstance(expr, BinaryOp) and expr.op in ("+", "-"):
         if expr.lhs.ctype.is_float_ptr:

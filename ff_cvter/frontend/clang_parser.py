@@ -64,13 +64,13 @@ class ClangFrontendError(RuntimeError):
     """Raised when Clang fails to parse C sources."""
 
 
-_ARR_RE = re.compile(r"^(.*)\[(\d+)\]\s*$")
+_ARR_RE = re.compile(r"^(.*)\[([^\[\]]+)\]\s*$")
 _FUNC_RET_RE = re.compile(r"^(.*?)\s*\(([^()]*)\)\s*$")
 _INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]+([<"][^>"]+[>"])', re.MULTILINE)
 _DEFINE_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+([^\r\n]+?)[ \t]*$", re.MULTILINE)
 
 
-def parse_ctype(qual_type: str) -> CType:
+def parse_ctype(qual_type: str, scalar_typedefs: Optional[Dict[str, str]] = None) -> CType:
     s = qual_type.strip()
     # Strip restrict / __restrict
     s = re.sub(r"\b(__restrict__|__restrict|restrict)\b", "", s).strip()
@@ -84,11 +84,12 @@ def parse_ctype(qual_type: str) -> CType:
             is_const = True
         s = re.sub(r"\bconst\b", "", s).strip()
 
-    array_size: Optional[int] = None
+    array_size: Optional[Any] = None
     m_arr = _ARR_RE.match(s)
     if m_arr:
         s = m_arr.group(1).strip()
-        array_size = int(m_arr.group(2))
+        arr_expr = m_arr.group(2).strip()
+        array_size = int(arr_expr) if arr_expr.isdigit() else arr_expr
         if s.startswith("const "):
             is_const = True
             s = s[6:].strip()
@@ -150,6 +151,14 @@ def parse_ctype(qual_type: str) -> CType:
             array_size=array_size,
         )
 
+    if scalar_typedefs and s in scalar_typedefs:
+        return CType(
+            base=scalar_typedefs[s],
+            ptr_depth=ptr_depth,
+            is_const=is_const,
+            array_size=array_size,
+        )
+
     # Otherwise assume typedef'd struct name
     return CType(
         base="struct",
@@ -160,12 +169,22 @@ def parse_ctype(qual_type: str) -> CType:
     )
 
 
-def _extract_return_type(func_qual_type: str) -> CType:
+def _extract_return_type(
+    func_qual_type: str,
+    scalar_typedefs: Optional[Dict[str, str]] = None,
+    desugared_qual_type: Optional[str] = None,
+) -> CType:
     # Function qualType looks like "void (State *, float *, int)"
     idx = func_qual_type.find("(")
-    if idx == -1:
-        return parse_ctype(func_qual_type)
-    return parse_ctype(func_qual_type[:idx].strip())
+    ret_str = func_qual_type if idx == -1 else func_qual_type[:idx].strip()
+    ct = parse_ctype(ret_str, scalar_typedefs)
+    if ct.base == "struct" and desugared_qual_type:
+        didx = desugared_qual_type.find("(")
+        dret = desugared_qual_type if didx == -1 else desugared_qual_type[:didx].strip()
+        desug = parse_ctype(dret, scalar_typedefs)
+        if desug.base != "struct":
+            return desug
+    return ct
 
 
 def _is_system_path(path: str) -> bool:
@@ -219,6 +238,19 @@ class _AstLowerer:
         self.current_scope_vars: List[Dict[str, str]] = []
         self.used_var_ids: Set[str] = set()
         self.global_ids: Dict[str, str] = {}
+        self.scalar_typedefs: Dict[str, str] = {}
+        self.deferred_header_errors: Dict[str, UnsupportedConstructError] = {}
+        self.emitted_nonstatic_fns: Set[str] = set()
+        self.emitted_globals: Set[str] = set()
+
+    def _resolve_type_dict(self, type_dict: Optional[Dict[str, Any]], fallback: str = "int") -> CType:
+        td = type_dict or {}
+        ct = parse_ctype(td.get("qualType", fallback), self.scalar_typedefs)
+        if ct.base == "struct" and "desugaredQualType" in td:
+            desug = parse_ctype(td["desugaredQualType"], self.scalar_typedefs)
+            if desug.base != "struct":
+                return desug
+        return ct
 
     def is_project_file(self, path: str) -> bool:
         if not path or path.startswith("<"):
@@ -264,46 +296,100 @@ class _AstLowerer:
             elif kind == "TypedefDecl":
                 self._lower_typedef_decl(decl, loc)
             elif kind == "VarDecl":
+                is_extern = decl.get("storageClass", "") == "extern"
                 g = self._lower_global_var(decl, loc)
-                if g and g.name not in tu.globals and loc.file == real_tu:
-                    tu.globals.append(g.name)
+                if g and not is_extern:
+                    if loc.file == real_tu and g.name not in tu.globals:
+                        tu.globals.append(g.name)
+                    elif loc.file != real_tu and g.init is not None and g.name not in self.emitted_globals:
+                        tu.globals.append(g.name)
+                        self.emitted_globals.add(g.name)
             elif kind == "FunctionDecl":
-                fn = self._lower_function_decl(decl, loc, real_tu)
-                if fn and fn.is_definition and loc.file == real_tu and fn.name not in tu.functions:
-                    tu.functions.append(fn.name)
+                in_header = loc.file != real_tu
+                if in_header and decl.get("storageClass", "") == "static":
+                    try:
+                        fn = self._lower_function_decl(decl, loc, real_tu)
+                    except UnsupportedConstructError as exc:
+                        fname = decl.get("name", "")
+                        if fname:
+                            self.deferred_header_errors[fname] = exc
+                        self.current_scope_vars = []
+                        self.used_var_ids = set()
+                        self.current_func = ""
+                        continue
+                else:
+                    fn = self._lower_function_decl(decl, loc, real_tu)
+                has_body = any(ch.get("kind") == "CompoundStmt" for ch in (decl.get("inner") or []))
+                if fn and fn.is_definition and has_body:
+                    if not in_header:
+                        if fn.name not in tu.functions:
+                            tu.functions.append(fn.name)
+                    elif fn.is_static:
+                        if fn.name not in tu.functions:
+                            tu.functions.append(fn.name)
+                    elif fn.name not in self.emitted_nonstatic_fns:
+                        tu.functions.append(fn.name)
+                        self.emitted_nonstatic_fns.add(fn.name)
 
     def _scan_preprocessor_metadata(self, path: str, tu: TranslationUnit) -> None:
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as f:
                 text = f.read()
-            tu.includes = _INCLUDE_RE.findall(text)
+            std_header_names = {
+                "string.h",
+                "stdlib.h",
+                "stdio.h",
+                "stdint.h",
+                "stdbool.h",
+                "stddef.h",
+                "limits.h",
+                "inttypes.h",
+            }
+            raw_includes = _INCLUDE_RE.findall(text)
+            resolved_tu_includes: List[str] = []
+            # Also recursively scan local headers included via "..."
+            queue: List[Tuple[str, List[str], Optional[List[str]]]] = [
+                (os.path.dirname(path), raw_includes, resolved_tu_includes)
+            ]
+            while queue:
+                base_dir, incs, out_list = queue.pop(0)
+                for inc in incs:
+                    if inc.startswith('"') and inc.endswith('"'):
+                        rel = inc[1:-1]
+                        found = False
+                        for cand_dir in [base_dir] + list(self.project.include_dirs):
+                            cand = os.path.realpath(os.path.join(cand_dir, rel))
+                            if os.path.exists(cand):
+                                found = True
+                                if out_list is not None and inc not in out_list:
+                                    out_list.append(inc)
+                                if cand not in self.project.headers:
+                                    with open(cand, "r", encoding="utf-8") as hf:
+                                        htext = hf.read()
+                                    h_incs = _INCLUDE_RE.findall(htext)
+                                    h_macros = []
+                                    for hm in _DEFINE_RE.finditer(htext):
+                                        hname, hval = hm.group(1), hm.group(2)
+                                        if not hname.endswith("_H") and hval:
+                                            h_macros.append(f"#define {hname} {hval}")
+                                    resolved_h_incs: List[str] = []
+                                    self.project.headers[cand] = HeaderUnit(
+                                        path=cand, includes=resolved_h_incs, macros=h_macros
+                                    )
+                                    queue.append((os.path.dirname(cand), h_incs, resolved_h_incs))
+                                break
+                        if not found and rel in std_header_names and out_list is not None:
+                            ang = f"<{rel}>"
+                            if ang not in out_list:
+                                out_list.append(ang)
+                        # Otherwise skip non-existent local headers skipped by preprocessor conditionals (e.g. #ifdef HAVE_CONFIG_H)
+                    elif out_list is not None and inc not in out_list:
+                        out_list.append(inc)
+            tu.includes = resolved_tu_includes
             for m in _DEFINE_RE.finditer(text):
                 name, val = m.group(1), m.group(2)
                 if not name.endswith("_H") and val:
                     tu.macros.append(f"#define {name} {val}")
-            # Also recursively scan local headers included via "..."
-            queue: List[Tuple[str, List[str]]] = [(os.path.dirname(path), list(tu.includes))]
-            while queue:
-                base_dir, incs = queue.pop(0)
-                for inc in incs:
-                    if inc.startswith('"') and inc.endswith('"'):
-                        rel = inc[1:-1]
-                        for cand_dir in [base_dir] + list(self.project.include_dirs):
-                            cand = os.path.realpath(os.path.join(cand_dir, rel))
-                            if os.path.exists(cand) and cand not in self.project.headers:
-                                with open(cand, "r", encoding="utf-8") as hf:
-                                    htext = hf.read()
-                                h_incs = _INCLUDE_RE.findall(htext)
-                                h_macros = []
-                                for hm in _DEFINE_RE.finditer(htext):
-                                    hname, hval = hm.group(1), hm.group(2)
-                                    if not hname.endswith("_H") and hval:
-                                        h_macros.append(f"#define {hname} {hval}")
-                                self.project.headers[cand] = HeaderUnit(
-                                    path=cand, includes=h_incs, macros=h_macros
-                                )
-                                queue.append((os.path.dirname(cand), h_incs))
-                                break
 
     def _lower_record_decl(self, decl: Dict[str, Any], loc: SourceLoc) -> None:
         tag = decl.get("tagUsed", "struct")
@@ -320,8 +406,7 @@ class _AstLowerer:
             floc = self.tracker.resolve(child)
             if child.get("kind") == "FieldDecl":
                 fname = child.get("name", "")
-                qtype = (child.get("type") or {}).get("qualType", "int")
-                ctype = parse_ctype(qtype)
+                ctype = self._resolve_type_dict(child.get("type"))
                 fields.append(
                     FieldDef(
                         name=fname,
@@ -348,8 +433,7 @@ class _AstLowerer:
             return
         inner = decl.get("inner") or []
         if inner and inner[0].get("kind") == "PointerType":
-            qtype = (decl.get("type") or {}).get("qualType", "void *")
-            ctype = parse_ctype(qtype)
+            ctype = self._resolve_type_dict(decl.get("type"), "void *")
             hu = self.project.headers.get(os.path.realpath(loc.file))
             if hu is not None and (tname, ctype) not in hu.pointer_typedefs:
                 hu.pointer_typedefs.append((tname, ctype))
@@ -381,13 +465,19 @@ class _AstLowerer:
                 del self.project.structs[old_key]
             self.project.structs[tname] = sdef
             self.last_anon_struct = None
+            return
+
+        # Track non-struct scalar typedefs (e.g. artsample_t, opus_val16)
+        td = decl.get("type") or {}
+        base_ct = self._resolve_type_dict(td)
+        if base_ct.base != "struct" and base_ct.ptr_depth == 0 and base_ct.array_size is None:
+            self.scalar_typedefs[tname] = base_ct.base
 
     def _lower_global_var(self, decl: Dict[str, Any], loc: SourceLoc) -> Optional[GlobalVar]:
         name = decl.get("name", "")
         if not name:
             return None
-        qtype = (decl.get("type") or {}).get("qualType", "int")
-        ctype = parse_ctype(qtype)
+        ctype = self._resolve_type_dict(decl.get("type"))
         storage = decl.get("storageClass", "")
         is_static = storage == "static"
         var_id = f"global::{name}"
@@ -417,8 +507,13 @@ class _AstLowerer:
         name = decl.get("name", "")
         if not name:
             return None
-        func_qtype = (decl.get("type") or {}).get("qualType", "void ()")
-        ret_type = _extract_return_type(func_qtype)
+        tdict = decl.get("type") or {}
+        func_qtype = tdict.get("qualType", "void ()")
+        ret_type = _extract_return_type(
+            func_qtype,
+            self.scalar_typedefs,
+            tdict.get("desugaredQualType"),
+        )
         is_static = decl.get("storageClass", "") == "static"
 
         params: List[ParamDef] = []
@@ -428,12 +523,11 @@ class _AstLowerer:
             cloc = self.tracker.resolve(child)
             if ckind == "ParmVarDecl":
                 pname = child.get("name") or f"arg{len(params)}"
-                pqtype = (child.get("type") or {}).get("qualType", "int")
                 params.append(
                     ParamDef(
                         name=pname,
                         param_id=f"{name}::{pname}",
-                        ctype=parse_ctype(pqtype),
+                        ctype=self._resolve_type_dict(child.get("type")),
                         loc=cloc,
                     )
                 )
@@ -512,8 +606,7 @@ class _AstLowerer:
                 vloc = self.tracker.resolve(v)
                 if v.get("kind") == "VarDecl":
                     vname = v.get("name", "")
-                    vqtype = (v.get("type") or {}).get("qualType", "int")
-                    vctype = parse_ctype(vqtype)
+                    vctype = self._resolve_type_dict(v.get("type"))
                     vid = f"{self.current_func}::var_{vname}"
                     if vid in self.used_var_ids:
                         self.local_counter += 1
@@ -606,8 +699,7 @@ class _AstLowerer:
     def _lower_expr(self, node: Dict[str, Any]) -> Expr:
         loc = self.tracker.resolve(node)
         kind = node.get("kind", "")
-        qtype = (node.get("type") or {}).get("qualType", "int")
-        ctype = parse_ctype(qtype)
+        ctype = self._resolve_type_dict(node.get("type"))
         inner = node.get("inner") or []
 
         if kind == "ParenExpr":
@@ -777,7 +869,7 @@ class _AstLowerer:
         if kind == "UnaryExprOrTypeTraitExpr":
             arg_type_info = node.get("argType")
             if arg_type_info:
-                arg_ct = parse_ctype(arg_type_info.get("qualType", "int"))
+                arg_ct = self._resolve_type_dict(arg_type_info)
                 return SizeofExpr(node_id=self.next_expr_id(), ctype=ctype, loc=loc, arg_type=arg_ct)
             arg_ex = self._lower_expr(inner[0]) if inner else None
             return SizeofExpr(node_id=self.next_expr_id(), ctype=ctype, loc=loc, arg_expr=arg_ex)
@@ -837,5 +929,12 @@ def parse_project(
         except json.JSONDecodeError as exc:
             raise ClangFrontendError(f"Invalid Clang JSON AST for {src}: {exc}") from exc
         lowerer.lower_tu(src, ast_json)
+
+    called_fns: Set[str] = {
+        callee for callees in project.call_graph.values() for callee in callees
+    }
+    for fn_name, exc in lowerer.deferred_header_errors.items():
+        if fn_name in called_fns:
+            raise exc
 
     return project

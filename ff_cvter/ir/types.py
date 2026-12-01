@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import re
-from typing import Optional
+from typing import Optional, Union
 
 
 @dataclass(frozen=True)
@@ -14,7 +14,7 @@ class CType:
     struct_name: Optional[str] = None
     ptr_depth: int = 0
     is_const: bool = False
-    array_size: Optional[int] = None
+    array_size: Optional[Union[int, str]] = None
 
     @property
     def is_float_scalar(self) -> bool:

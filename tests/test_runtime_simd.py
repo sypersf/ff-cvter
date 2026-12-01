@@ -98,6 +98,12 @@ static void test_math_accuracy(void) {
     assert(fabs(ff_to_float(ff_atan2_q32(ff_from_float_q32(-2.0, 24), 24, ff_from_float_q32(-3.0, 24), 24, 24), 24) - atan2(-2.0, -3.0)) < 1e-4);
     assert(ff_to_float(ff_floor_q32(ff_from_float_q32(-1.25, 24), 24, 24), 24) == -2.0);
     assert(ff_to_float(ff_ceil_q32(ff_from_float_q32(-1.25, 24), 24, 24), 24) == -1.0);
+    double txs[] = {-1.2, -0.7, -0.25, 0.0, 0.25, 0.7, 1.2};
+    for (int i = 0; i < 7; i++) {
+        int32_t fx = ff_from_float_q32(txs[i], 24);
+        double xq = ff_to_float(fx, 24);
+        assert(fabs(ff_to_float(ff_tan_q32(fx, 24, 24), 24) - tan(xq)) < 1e-5);
+    }
 }
 
 #if defined(__ARM_NEON) || defined(__aarch64__)

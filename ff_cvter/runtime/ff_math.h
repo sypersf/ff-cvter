@@ -557,6 +557,12 @@ FF_INLINE int32_t ff_ceil_q32(int64_t x, int in_frac, int out_frac) {
     return ff_convert_q32(-fl, in_frac, out_frac);
 }
 
+FF_INLINE int32_t ff_tan_q32(int64_t x, int in_frac, int out_frac) {
+    int64_t s = (int64_t)ff_sin_q32(x, in_frac, 30);
+    int64_t c = (int64_t)ff_cos_q32(x, in_frac, 30);
+    return ff_div_q32(s, 30, c, 30, out_frac);
+}
+
 #ifdef __cplusplus
 }
 #endif

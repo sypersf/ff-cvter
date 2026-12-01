@@ -106,6 +106,7 @@ DEFAULT_MATH_REGISTRY.register(MathSpec(("expf", "exp"), _make_unary_q32("ff_exp
 DEFAULT_MATH_REGISTRY.register(MathSpec(("powf", "pow"), _emit_pow))
 DEFAULT_MATH_REGISTRY.register(MathSpec(("sinf", "sin"), _make_unary_q32("ff_sin_q32")))
 DEFAULT_MATH_REGISTRY.register(MathSpec(("cosf", "cos"), _make_unary_q32("ff_cos_q32")))
+DEFAULT_MATH_REGISTRY.register(MathSpec(("tanf", "tan"), _make_unary_q32("ff_tan_q32")))
 DEFAULT_MATH_REGISTRY.register(MathSpec(("tanhf", "tanh"), _make_unary_q32("ff_tanh_q32")))
 DEFAULT_MATH_REGISTRY.register(MathSpec(("asinf", "asin"), _make_unary_q32("ff_asin_q32")))
 DEFAULT_MATH_REGISTRY.register(MathSpec(("acosf", "acos"), _make_unary_q32("ff_acos_q32")))
