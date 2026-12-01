@@ -1,0 +1,7 @@
+#ifndef AUDIO_COMMON_H
+#define AUDIO_COMMON_H
+
+#define AUDIO_MAX_TAPS 64
+#define AUDIO_MAX_BLOCK 256
+
+#endif /* AUDIO_COMMON_H */

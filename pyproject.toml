@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ff-cvter"
+version = "0.1.0"
+description = "Audio Float-to-Fixed C Transpiler with SIMD Acceleration (NEON/AVX2) and 3-Way Differential Verification"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+ff-cvter = "ff_cvter.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ff_cvter*"]
+
+[tool.setuptools.package-data]
+ff_cvter = ["runtime/*.h"]
