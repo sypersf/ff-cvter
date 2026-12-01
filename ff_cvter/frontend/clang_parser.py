@@ -13,8 +13,12 @@ from ff_cvter.ir.nodes import (
     BlockStmt,
     BreakStmt,
     CallExpr,
+    CaseStmt,
     CastExpr,
+    CompoundLiteralExpr,
     ContinueStmt,
+    DefaultStmt,
+    DoWhileStmt,
     Expr,
     ExprStmt,
     FieldDef,
@@ -30,9 +34,11 @@ from ff_cvter.ir.nodes import (
     ParamDef,
     ProjectIR,
     ReturnStmt,
+    SizeofExpr,
     SourceLoc,
     Stmt,
     StructDef,
+    SwitchStmt,
     TernaryOp,
     TranslationUnit,
     UnaryOp,
@@ -340,9 +346,17 @@ class _AstLowerer:
         tname = decl.get("name", "")
         if not tname:
             return
+        inner = decl.get("inner") or []
+        if inner and inner[0].get("kind") == "PointerType":
+            qtype = (decl.get("type") or {}).get("qualType", "void *")
+            ctype = parse_ctype(qtype)
+            hu = self.project.headers.get(os.path.realpath(loc.file))
+            if hu is not None and (tname, ctype) not in hu.pointer_typedefs:
+                hu.pointer_typedefs.append((tname, ctype))
+            return
         # Find referenced RecordDecl id in inner ElaboratedType/RecordType
         target_id: Optional[str] = None
-        for child in decl.get("inner") or []:
+        for child in inner:
             if "ownedTagDecl" in child:
                 target_id = child["ownedTagDecl"].get("id")
                 break
@@ -547,6 +561,25 @@ class _AstLowerer:
             cond_expr = self._lower_expr(inner[0])
             body_stmt = self._lower_stmt_single(inner[1])
             return [WhileStmt(loc=loc, cond=cond_expr, body=body_stmt)]
+        if kind == "DoStmt":
+            inner = node.get("inner") or []
+            body_stmt = self._lower_stmt_single(inner[0])
+            cond_expr = self._lower_expr(inner[1])
+            return [DoWhileStmt(loc=loc, cond=cond_expr, body=body_stmt)]
+        if kind == "SwitchStmt":
+            inner = node.get("inner") or []
+            cond_expr = self._lower_expr(inner[0])
+            body_stmt = self._lower_stmt_single(inner[1])
+            return [SwitchStmt(loc=loc, cond=cond_expr, body=body_stmt)]
+        if kind == "CaseStmt":
+            inner = node.get("inner") or []
+            val_expr = self._lower_expr(inner[0])
+            body_stmt = self._lower_stmt_single(inner[1])
+            return [CaseStmt(loc=loc, value=val_expr, body=body_stmt)]
+        if kind == "DefaultStmt":
+            inner = node.get("inner") or []
+            body_stmt = self._lower_stmt_single(inner[0])
+            return [DefaultStmt(loc=loc, body=body_stmt)]
         if kind == "ReturnStmt":
             inner = node.get("inner") or []
             val = self._lower_expr(inner[0]) if inner else None
@@ -583,7 +616,13 @@ class _AstLowerer:
         if kind == "ImplicitCastExpr":
             cast_kind = node.get("castKind", "")
             sub = self._lower_expr(inner[0])
-            if cast_kind in ("LValueToRValue", "ArrayToPointerDecay", "FunctionToPointerDecay", "NoOp"):
+            if cast_kind in (
+                "LValueToRValue",
+                "ArrayToPointerDecay",
+                "FunctionToPointerDecay",
+                "BuiltinFnToFnPtr",
+                "NoOp",
+            ):
                 return sub
             return CastExpr(
                 node_id=self.next_expr_id(),
@@ -710,7 +749,14 @@ class _AstLowerer:
                 )
             if self.current_func:
                 self.project.call_graph.setdefault(self.current_func, set()).add(callee_name)
-            args = [self._lower_expr(a) for a in inner[1:]]
+            if callee_name in ("__builtin___memset_chk", "__builtin_memset") and len(inner) >= 4:
+                callee_name = "memset"
+                args = [self._lower_expr(a) for a in inner[1:4]]
+            elif callee_name in ("__builtin___memcpy_chk", "__builtin_memcpy") and len(inner) >= 4:
+                callee_name = "memcpy"
+                args = [self._lower_expr(a) for a in inner[1:4]]
+            else:
+                args = [self._lower_expr(a) for a in inner[1:]]
             return CallExpr(
                 node_id=self.next_expr_id(),
                 ctype=ctype,
@@ -722,6 +768,19 @@ class _AstLowerer:
         if kind == "InitListExpr":
             elems = [self._lower_expr(e) for e in inner]
             return InitListExpr(node_id=self.next_expr_id(), ctype=ctype, loc=loc, elements=elems)
+
+        if kind == "CompoundLiteralExpr" and inner:
+            init_node = inner[0]
+            elems = [self._lower_expr(e) for e in (init_node.get("inner") or [])]
+            return CompoundLiteralExpr(node_id=self.next_expr_id(), ctype=ctype, loc=loc, elements=elems)
+
+        if kind == "UnaryExprOrTypeTraitExpr":
+            arg_type_info = node.get("argType")
+            if arg_type_info:
+                arg_ct = parse_ctype(arg_type_info.get("qualType", "int"))
+                return SizeofExpr(node_id=self.next_expr_id(), ctype=ctype, loc=loc, arg_type=arg_ct)
+            arg_ex = self._lower_expr(inner[0]) if inner else None
+            return SizeofExpr(node_id=self.next_expr_id(), ctype=ctype, loc=loc, arg_expr=arg_ex)
 
         if kind == "ConstantExpr" and inner:
             return self._lower_expr(inner[0])

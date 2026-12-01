@@ -12,8 +12,12 @@ from ff_cvter.ir.nodes import (
     BlockStmt,
     BreakStmt,
     CallExpr,
+    CaseStmt,
     CastExpr,
+    CompoundLiteralExpr,
     ContinueStmt,
+    DefaultStmt,
+    DoWhileStmt,
     Expr,
     ExprStmt,
     FloatLit,
@@ -26,8 +30,10 @@ from ff_cvter.ir.nodes import (
     MemberAccess,
     ProjectIR,
     ReturnStmt,
+    SizeofExpr,
     Stmt,
     StructDef,
+    SwitchStmt,
     TernaryOp,
     TranslationUnit,
     UnaryOp,
@@ -340,6 +346,21 @@ class _ProbeEmitter:
             cond = self._emit_expr(stmt.cond)
             body_s = self._emit_stmt_block(stmt.body, indent)
             return f"{pad}while ({cond}) {body_s}"
+        if isinstance(stmt, DoWhileStmt):
+            cond = self._emit_expr(stmt.cond)
+            body_s = self._emit_stmt_block(stmt.body, indent)
+            return f"{pad}do {body_s} while ({cond});"
+        if isinstance(stmt, SwitchStmt):
+            cond = self._emit_expr(stmt.cond)
+            body_s = self._emit_stmt_block(stmt.body, indent)
+            return f"{pad}switch ({cond}) {body_s}"
+        if isinstance(stmt, CaseStmt):
+            val = self._emit_expr(stmt.value, allow_probe=False)
+            body_s = self._emit_stmt(stmt.body, indent)
+            return f"{pad}case {val}:\n{body_s}"
+        if isinstance(stmt, DefaultStmt):
+            body_s = self._emit_stmt(stmt.body, indent)
+            return f"{pad}default:\n{body_s}"
         if isinstance(stmt, ReturnStmt):
             if stmt.value is not None:
                 return f"{pad}return {self._emit_expr(stmt.value)};"
@@ -456,6 +477,24 @@ class _ProbeEmitter:
         if isinstance(expr, InitListExpr):
             elems = ", ".join(self._emit_expr(e, allow_probe=False) for e in expr.elements)
             return f"{{{elems}}}"
+        if isinstance(expr, CompoundLiteralExpr):
+            sdef = self.project.structs.get(expr.ctype.struct_name or "")
+            parts: List[str] = []
+            for idx, el in enumerate(expr.elements):
+                el_code = self._emit_expr(el, allow_probe=allow_probe)
+                if allow_probe and sdef and idx < len(sdef.fields):
+                    fld = sdef.fields[idx]
+                    if fld.ctype.is_float_scalar:
+                        el_code = self._probe_wrap(fld.field_id, fld.ctype, el_code)
+                parts.append(el_code)
+            tname = expr.ctype.c_spelling()
+            return f"({tname}){{{', '.join(parts)}}}"
+        if isinstance(expr, SizeofExpr):
+            if expr.arg_type is not None:
+                return f"sizeof({expr.arg_type.c_spelling()})"
+            if expr.arg_expr is not None:
+                return f"sizeof({self._emit_expr(expr.arg_expr, allow_probe=False)})"
+            return "sizeof(int)"
         raise TypeError(f"Unsupported expr in probe emitter: {type(expr)}")
 
 

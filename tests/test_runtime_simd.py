@@ -63,28 +63,41 @@ static void test_math_accuracy(void) {
         assert(fabs(got - ref) < 1e-6);
     }
 
-    /* log2, log, log10 in Q24 */
+    /* log2, log, log10 in Q24 (< 1e-6 vs exact quantized input xq) */
     double lxs[] = {0.001, 0.1, 0.5, 1.0, 1.5, 3.7, 16.0};
     for (int i = 0; i < 7; i++) {
         int32_t fx = ff_from_float_q32(lxs[i], 24);
-        assert(fabs(ff_to_float(ff_log2_q32(fx, 24, 24), 24) - log2(lxs[i])) < 1e-4);
-        assert(fabs(ff_to_float(ff_log_q32(fx, 24, 24), 24) - log(lxs[i])) < 1e-4);
-        assert(fabs(ff_to_float(ff_log10_q32(fx, 24, 24), 24) - log10(lxs[i])) < 1e-4);
+        double xq = ff_to_float(fx, 24);
+        assert(fabs(ff_to_float(ff_log2_q32(fx, 24, 24), 24) - log2(xq)) < 1e-6);
+        assert(fabs(ff_to_float(ff_log_q32(fx, 24, 24), 24) - log(xq)) < 1e-6);
+        assert(fabs(ff_to_float(ff_log10_q32(fx, 24, 24), 24) - log10(xq)) < 1e-6);
     }
 
-    /* exp2, exp, pow, sin, cos, tanh */
+    /* exp2, exp, pow, sin, cos, tanh (< 1e-6 for sin, cos, exp2) */
     for (int i = -6; i <= 6; i++) {
         double v = i * 0.4;
         int32_t fx = ff_from_float_q32(v, 24);
-        assert(fabs(ff_to_float(ff_exp2_q32(fx, 24, 20), 20) - exp2(v)) < 1e-3);
+        assert(fabs(ff_to_float(ff_exp2_q32(fx, 24, 24), 24) - exp2(v)) < 1e-6);
         assert(fabs(ff_to_float(ff_exp_q32(fx, 24, 20), 20) - exp(v)) < 2e-3);
-        assert(fabs(ff_to_float(ff_sin_q32(fx, 24, 24), 24) - sin(v)) < 1e-4);
-        assert(fabs(ff_to_float(ff_cos_q32(fx, 24, 24), 24) - cos(v)) < 1e-4);
+        assert(fabs(ff_to_float(ff_sin_q32(fx, 24, 24), 24) - sin(v)) < 1e-6);
+        assert(fabs(ff_to_float(ff_cos_q32(fx, 24, 24), 24) - cos(v)) < 1e-6);
         assert(fabs(ff_to_float(ff_tanh_q32(fx, 24, 24), 24) - tanh(v)) < 1e-4);
     }
     int32_t base = ff_from_float_q32(2.5, 24);
     int32_t ex = ff_from_float_q32(1.75, 24);
     assert(fabs(ff_to_float(ff_pow_q32(base, 24, ex, 24, 20), 20) - pow(2.5, 1.75)) < 1e-3);
+
+    /* asin, acos, atan, atan2, floor, ceil */
+    double axs[] = {-0.99, -0.75, -0.5, -0.1, 0.0, 0.1, 0.5, 0.75, 0.99, 1.0};
+    for (int i = 0; i < 10; i++) {
+        int32_t fx = ff_from_float_q32(axs[i], 24);
+        assert(fabs(ff_to_float(ff_asin_q32(fx, 24, 24), 24) - asin(axs[i])) < 1e-4);
+        assert(fabs(ff_to_float(ff_acos_q32(fx, 24, 24), 24) - acos(axs[i])) < 1e-4);
+        assert(fabs(ff_to_float(ff_atan_q32(fx, 24, 24), 24) - atan(axs[i])) < 1e-4);
+    }
+    assert(fabs(ff_to_float(ff_atan2_q32(ff_from_float_q32(-2.0, 24), 24, ff_from_float_q32(-3.0, 24), 24, 24), 24) - atan2(-2.0, -3.0)) < 1e-4);
+    assert(ff_to_float(ff_floor_q32(ff_from_float_q32(-1.25, 24), 24, 24), 24) == -2.0);
+    assert(ff_to_float(ff_ceil_q32(ff_from_float_q32(-1.25, 24), 24, 24), 24) == -1.0);
 }
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -248,6 +261,45 @@ class TestRuntimeAndSimd(unittest.TestCase):
             text=True,
         )
         self.assertEqual(comp.returncode, 0, msg=comp.stderr)
+
+    def test_propagate_inf_sentinel(self) -> None:
+        code = r"""
+#define FF_TRACK_OVERFLOW 1
+#define FF_OVERFLOW_STORAGE 1
+#define FF_PROPAGATE_INF 1
+#include "ff_fixed.h"
+#include "ff_math.h"
+#include <assert.h>
+#include <stdio.h>
+
+int main(void) {
+    g_ff_overflow_count = 0;
+    int32_t inf_val = ff_div_q32(1LL << 29, 29, 0, 30, 25);
+    assert(g_ff_overflow_count == 1);
+    assert(inf_val == INT32_MAX);
+    int32_t lg = ff_log10_q32(inf_val, 25, 29);
+    int32_t db = ff_mul_q32(20LL << 25, 25, lg, 29, 24);
+    assert(ff_isinf_q32(db) == 1);
+    assert(ff_isinf_q32(16777216) == 0);
+    assert(g_ff_overflow_count == 1);
+    printf("PROPAGATE_INF_OK\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "test_inf.c")
+            exe = os.path.join(tmp, "test_inf")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(code)
+            comp = subprocess.run(
+                ["clang", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", RUNTIME_DIR, src, "-o", exe],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(comp.returncode, 0, msg=comp.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, msg=run.stderr + run.stdout)
+            self.assertIn("PROPAGATE_INF_OK", run.stdout)
 
 
 if __name__ == "__main__":

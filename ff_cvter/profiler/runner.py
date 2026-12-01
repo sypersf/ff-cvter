@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 from typing import Iterable, Optional
 
-from ff_cvter.ir.nodes import ProjectIR
+from ff_cvter.ir.nodes import ProjectIR, has_nan_inf_guards
 from ff_cvter.profiler.instrument import (
     ProfileData,
     collect_static_global_stats,
@@ -23,6 +23,7 @@ def run_profile(
     work_dir: Optional[str] = None,
     include_dirs: Iterable[str] = (),
     defines: Iterable[str] = (),
+    allow_nan_inf: bool = False,
 ) -> ProfileData:
     """Instrument project, compile with driver_c, execute, and return merged ProfileData."""
     driver_real = os.path.realpath(driver_c)
@@ -83,7 +84,12 @@ def run_profile(
             else:
                 profile.stats[vid] = st
 
-        nan_hits = [f"{vid} ({st.nan_inf})" for vid, st in profile.stats.items() if st.nan_inf > 0]
+        guarded = allow_nan_inf or has_nan_inf_guards(project)
+        nan_hits = [
+            f"{vid} ({st.nan_inf})"
+            for vid, st in profile.stats.items()
+            if st.nan_inf > 0 and (not guarded or st.count == 0)
+        ]
         if nan_hits:
             raise ProfileRunError(f"NaN/Inf observed during float profiling: {', '.join(nan_hits)}")
 

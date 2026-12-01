@@ -8,7 +8,11 @@ from ff_cvter.ir.nodes import (
     BinaryOp,
     BlockStmt,
     CallExpr,
+    CaseStmt,
     CastExpr,
+    CompoundLiteralExpr,
+    DefaultStmt,
+    DoWhileStmt,
     Expr,
     ExprStmt,
     ForStmt,
@@ -17,7 +21,9 @@ from ff_cvter.ir.nodes import (
     MemberAccess,
     ProjectIR,
     ReturnStmt,
+    SizeofExpr,
     Stmt,
+    SwitchStmt,
     TernaryOp,
     UnaryOp,
     VarDeclStmt,
@@ -151,6 +157,17 @@ def _walk_stmt_exprs(stmt: Stmt, accumulators: Set[str], math_vars: Set[str], in
     elif isinstance(stmt, WhileStmt):
         _walk_expr(stmt.cond, accumulators, math_vars, True)
         _walk_stmt_exprs(stmt.body, accumulators, math_vars, True)
+    elif isinstance(stmt, DoWhileStmt):
+        _walk_stmt_exprs(stmt.body, accumulators, math_vars, True)
+        _walk_expr(stmt.cond, accumulators, math_vars, True)
+    elif isinstance(stmt, SwitchStmt):
+        _walk_expr(stmt.cond, accumulators, math_vars, in_loop)
+        _walk_stmt_exprs(stmt.body, accumulators, math_vars, in_loop)
+    elif isinstance(stmt, CaseStmt):
+        _walk_expr(stmt.value, accumulators, math_vars, in_loop)
+        _walk_stmt_exprs(stmt.body, accumulators, math_vars, in_loop)
+    elif isinstance(stmt, DefaultStmt):
+        _walk_stmt_exprs(stmt.body, accumulators, math_vars, in_loop)
     elif isinstance(stmt, ReturnStmt):
         if stmt.value is not None:
             _walk_expr(stmt.value, accumulators, math_vars, in_loop)
@@ -167,6 +184,8 @@ def _expr_uses_math(expr: Expr) -> bool:
         return _expr_uses_math(expr.cond) or _expr_uses_math(expr.then_expr) or _expr_uses_math(expr.else_expr)
     if isinstance(expr, CastExpr):
         return _expr_uses_math(expr.operand)
+    if isinstance(expr, CompoundLiteralExpr):
+        return any(_expr_uses_math(e) for e in expr.elements)
     return False
 
 
@@ -194,6 +213,9 @@ def _walk_expr(expr: Expr, accumulators: Set[str], math_vars: Set[str], in_loop:
         _walk_expr(expr.index, accumulators, math_vars, in_loop)
     elif isinstance(expr, MemberAccess):
         _walk_expr(expr.base, accumulators, math_vars, in_loop)
+    elif isinstance(expr, CompoundLiteralExpr):
+        for e in expr.elements:
+            _walk_expr(e, accumulators, math_vars, in_loop)
 
 
 def _collect_all_symbols(
@@ -260,6 +282,17 @@ def _collect_all_symbols(
         elif isinstance(stmt, WhileStmt):
             collect_expr(fn, stmt.cond)
             collect_stmt(fn, stmt.body)
+        elif isinstance(stmt, DoWhileStmt):
+            collect_stmt(fn, stmt.body)
+            collect_expr(fn, stmt.cond)
+        elif isinstance(stmt, SwitchStmt):
+            collect_expr(fn, stmt.cond)
+            collect_stmt(fn, stmt.body)
+        elif isinstance(stmt, CaseStmt):
+            collect_expr(fn, stmt.value)
+            collect_stmt(fn, stmt.body)
+        elif isinstance(stmt, DefaultStmt):
+            collect_stmt(fn, stmt.body)
         elif isinstance(stmt, ReturnStmt):
             if stmt.value is not None:
                 collect_expr(fn, stmt.value)
@@ -303,6 +336,11 @@ def _collect_all_symbols(
             collect_expr(fn, expr.index)
         elif isinstance(expr, MemberAccess):
             collect_expr(fn, expr.base)
+        elif isinstance(expr, CompoundLiteralExpr):
+            for e in expr.elements:
+                collect_expr(fn, e)
+        elif isinstance(expr, SizeofExpr) and expr.arg_expr is not None:
+            collect_expr(fn, expr.arg_expr)
 
     for fn in project.functions.values():
         for p in fn.params:

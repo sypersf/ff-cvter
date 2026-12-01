@@ -14,8 +14,12 @@ from ff_cvter.ir.nodes import (
     BlockStmt,
     BreakStmt,
     CallExpr,
+    CaseStmt,
     CastExpr,
+    CompoundLiteralExpr,
     ContinueStmt,
+    DefaultStmt,
+    DoWhileStmt,
     Expr,
     ExprStmt,
     FloatLit,
@@ -31,11 +35,15 @@ from ff_cvter.ir.nodes import (
     ProjectIR,
     ReturnStmt,
     SimdLoopStmt,
+    SizeofExpr,
+    SourceLoc,
     Stmt,
     StructDef,
+    SwitchStmt,
     TernaryOp,
     TranslationUnit,
     UnaryOp,
+    has_nan_inf_guards,
     VarDeclStmt,
     VarRef,
     WhileStmt,
@@ -184,6 +192,12 @@ class FixedCEmitter:
                 lines.extend(self._emit_struct_def(sdef))
                 lines.append("")
 
+        # Pointer typedef aliases (e.g. typedef sf_snd_st *sf_snd;)
+        for alias_name, alias_ct in hu.pointer_typedefs:
+            lines.append(f"typedef {alias_ct.c_spelling(alias_name)};")
+        if hu.pointer_typedefs:
+            lines.append("")
+
         # Function prototypes declared in this header
         for fn in self.project.functions.values():
             if any(os.path.realpath(d) == os.path.realpath(hpath) for d in fn.declared_in):
@@ -193,12 +207,15 @@ class FixedCEmitter:
         return "\n".join(lines) + "\n"
 
     def emit_tu(self, tu: TranslationUnit) -> str:
-        lines: List[str] = [
+        lines: List[str] = []
+        if has_nan_inf_guards(self.project):
+            lines.append("#define FF_PROPAGATE_INF 1")
+        lines.extend([
             "#include <stdint.h>",
             '#include "ff_fixed.h"',
             '#include "ff_math.h"',
             '#include "ff_simd.h"',
-        ]
+        ])
         for inc in tu.includes:
             if inc not in _SKIP_INCLUDES:
                 lines.append(f"#include {inc}")
@@ -342,6 +359,31 @@ class FixedCEmitter:
             out = [f"{pad}while ({cond_s}) {{"]
             out.extend(self._emit_stmt_body(fn, stmt.body, indent + 1))
             out.append(f"{pad}}}")
+            return out
+
+        if isinstance(stmt, DoWhileStmt):
+            cond_s, _ = self._emit_expr(stmt.cond)
+            out = [f"{pad}do {{"]
+            out.extend(self._emit_stmt_body(fn, stmt.body, indent + 1))
+            out.append(f"{pad}}} while ({cond_s});")
+            return out
+
+        if isinstance(stmt, SwitchStmt):
+            cond_s, _ = self._emit_expr(stmt.cond)
+            out = [f"{pad}switch ({cond_s}) {{"]
+            out.extend(self._emit_stmt_body(fn, stmt.body, indent + 1))
+            out.append(f"{pad}}}")
+            return out
+
+        if isinstance(stmt, CaseStmt):
+            val_s, _ = self._emit_expr(stmt.value)
+            out = [f"{pad}case {val_s}:"]
+            out.extend(self._emit_stmt(fn, stmt.body, indent + 1))
+            return out
+
+        if isinstance(stmt, DefaultStmt):
+            out = [f"{pad}default:"]
+            out.extend(self._emit_stmt(fn, stmt.body, indent + 1))
             return out
 
         if isinstance(stmt, ReturnStmt):
@@ -591,8 +633,8 @@ class FixedCEmitter:
             return self._emit_binary_op(expr, preferred_q)
 
         if isinstance(expr, TernaryOp):
-            cond_c, _ = self._emit_expr(expr.cond)
             if expr.ctype.is_float_scalar:
+                cond_c, _ = self._emit_expr(expr.cond)
                 out_q = preferred_q or self.plan.get_format(expr.node_id)
                 tc, tq = self._emit_expr(expr.then_expr, preferred_q=out_q)
                 ec, eq = self._emit_expr(expr.else_expr, preferred_q=out_q)
@@ -601,6 +643,9 @@ class FixedCEmitter:
                 return f"(({cond_c}) ? ({tc_conv}) : ({ec_conv}))", out_q
             tc, _ = self._emit_expr(expr.then_expr)
             ec, _ = self._emit_expr(expr.else_expr)
+            if tc == ec:
+                return tc, None
+            cond_c, _ = self._emit_expr(expr.cond)
             return f"(({cond_c}) ? ({tc}) : ({ec}))", None
 
         if isinstance(expr, CallExpr):
@@ -616,7 +661,10 @@ class FixedCEmitter:
                         ac, aq_opt = self._emit_expr(arg)
                         aq = aq_opt or QFormat(32, 0)
                     arg_pairs.append((ac, aq))
-                return self.math_registry.emit(expr.callee, arg_pairs, out_q), out_q
+                code = self.math_registry.emit(expr.callee, arg_pairs, out_q)
+                if not expr.ctype.is_float_scalar:
+                    return code, None
+                return code, out_q
 
             callee_fn = self.project.functions.get(expr.callee)
             arg_strs: List[str] = []
@@ -638,6 +686,35 @@ class FixedCEmitter:
         if isinstance(expr, InitListExpr):
             elems = [self._emit_expr(e, preferred_q=preferred_q)[0] for e in expr.elements]
             return "{" + ", ".join(elems) + "}", None
+
+        if isinstance(expr, CompoundLiteralExpr):
+            sdef = self.project.structs.get(expr.ctype.struct_name or "")
+            parts: List[str] = []
+            for idx, el in enumerate(expr.elements):
+                if sdef and idx < len(sdef.fields):
+                    fld = sdef.fields[idx]
+                    if fld.ctype.is_float_scalar:
+                        fq = self.plan.get_format(fld.field_id)
+                        fval = _extract_literal_float(el)
+                        if fval is not None:
+                            qval = fq.quantize(fval)
+                            parts.append(f"{qval}LL" if fq.bits == 64 else str(qval))
+                        else:
+                            ec, eq = self._emit_expr(el, preferred_q=fq)
+                            parts.append(self._convert_expr(ec, eq, fq))
+                        continue
+                ec, _ = self._emit_expr(el)
+                parts.append(ec)
+            tname = expr.ctype.c_spelling()
+            return f"({tname}){{ {', '.join(parts)} }}", None
+
+        if isinstance(expr, SizeofExpr):
+            if expr.arg_type is not None:
+                return f"sizeof({expr.arg_type.c_spelling()})", None
+            if expr.arg_expr is not None:
+                ec, _ = self._emit_expr(expr.arg_expr)
+                return f"sizeof({ec})", None
+            return "sizeof(int)", None
 
         raise TypeError(f"Unsupported expr in C emitter: {type(expr)}")
 
@@ -813,7 +890,7 @@ class BridgeEmitter:
             lines.append(f"}} FFOrig_{tname};")
             lines.append("")
 
-        # Emit conversion helpers for each struct
+        # Emit conversion & logging helpers for each struct
         for sdef in ordered_structs:
             tname = sdef.typedef_name or sdef.name
             lines.append(f"static void ff_bridge_to_fixed_{tname}(const FFOrig_{tname} *src, {tname} *dst) {{")
@@ -827,7 +904,14 @@ class BridgeEmitter:
                     lines.append(f"        dst->{fld.name}[_i] = ff_from_float_q{q.bits}((double)src->{fld.name}[_i], {q.frac});")
                     lines.append("    }")
                 elif fld.ctype.is_struct and fld.ctype.ptr_depth == 0:
-                    lines.append(f"    ff_bridge_to_fixed_{fld.ctype.struct_name}(&src->{fld.name}, &dst->{fld.name});")
+                    if fld.ctype.array_size is not None:
+                        lines.append(f"    for (int _i = 0; _i < {fld.ctype.array_size}; _i++) {{")
+                        lines.append(f"        ff_bridge_to_fixed_{fld.ctype.struct_name}(&src->{fld.name}[_i], &dst->{fld.name}[_i]);")
+                        lines.append("    }")
+                    else:
+                        lines.append(f"    ff_bridge_to_fixed_{fld.ctype.struct_name}(&src->{fld.name}, &dst->{fld.name});")
+                elif fld.ctype.is_struct and fld.ctype.ptr_depth > 0:
+                    lines.append(f"    dst->{fld.name} = ({fld.ctype.c_spelling()})src->{fld.name};")
                 elif fld.ctype.array_size is not None:
                     lines.append(f"    memcpy(dst->{fld.name}, src->{fld.name}, sizeof(dst->{fld.name}));")
                 else:
@@ -848,11 +932,38 @@ class BridgeEmitter:
                     )
                     lines.append("    }")
                 elif fld.ctype.is_struct and fld.ctype.ptr_depth == 0:
-                    lines.append(f"    ff_bridge_to_orig_{fld.ctype.struct_name}(&src->{fld.name}, &dst->{fld.name});")
+                    if fld.ctype.array_size is not None:
+                        lines.append(f"    for (int _i = 0; _i < {fld.ctype.array_size}; _i++) {{")
+                        lines.append(f"        ff_bridge_to_orig_{fld.ctype.struct_name}(&src->{fld.name}[_i], &dst->{fld.name}[_i]);")
+                        lines.append("    }")
+                    else:
+                        lines.append(f"    ff_bridge_to_orig_{fld.ctype.struct_name}(&src->{fld.name}, &dst->{fld.name});")
+                elif fld.ctype.is_struct and fld.ctype.ptr_depth > 0:
+                    stars = "*" * fld.ctype.ptr_depth
+                    lines.append(f"    dst->{fld.name} = (FFOrig_{fld.ctype.struct_name} {stars})src->{fld.name};")
                 elif fld.ctype.array_size is not None:
                     lines.append(f"    memcpy(dst->{fld.name}, src->{fld.name}, sizeof(dst->{fld.name}));")
                 else:
                     lines.append(f"    dst->{fld.name} = src->{fld.name};")
+            lines.append("}")
+            lines.append("")
+
+            lines.append(f"static void ff_bridge_log_struct_{tname}(const {tname} *s) {{")
+            for fld in sdef.fields:
+                if fld.ctype.is_float_scalar:
+                    q = self.plan.get_format(fld.field_id)
+                    lines.append(
+                        f"    ff_bridge_log_val((int64_t)s->{fld.name}, ff_to_float((int64_t)s->{fld.name}, {q.frac}));"
+                    )
+                elif fld.ctype.is_float_like and fld.ctype.array_size is not None:
+                    q = self.plan.get_format(fld.field_id)
+                    lines.append(f"    for (int _i = 0; _i < {fld.ctype.array_size}; _i++) {{")
+                    lines.append(
+                        f"        ff_bridge_log_val((int64_t)s->{fld.name}[_i], ff_to_float((int64_t)s->{fld.name}[_i], {q.frac}));"
+                    )
+                    lines.append("    }")
+                elif fld.ctype.is_struct and fld.ctype.ptr_depth == 0 and fld.ctype.array_size is None:
+                    lines.append(f"    ff_bridge_log_struct_{fld.ctype.struct_name}(&s->{fld.name});")
             lines.append("}")
             lines.append("")
 
@@ -862,6 +973,102 @@ class BridgeEmitter:
             lines.append("")
 
         return "\n".join(lines)
+
+    def _analyze_struct_ptr_params(self, fn: FunctionDef) -> Tuple[Set[str], Set[str]]:
+        indexed: Set[str] = set()
+        written: Set[str] = set()
+        struct_params = {p.name for p in fn.params if p.ctype.is_struct_ptr}
+        if not struct_params or fn.body is None:
+            return indexed, written
+
+        def indexed_base(e: Expr) -> Optional[str]:
+            if isinstance(e, VarRef):
+                return e.name
+            if isinstance(e, CastExpr):
+                return indexed_base(e.operand)
+            if isinstance(e, ArraySubscript):
+                return indexed_base(e.base)
+            return None
+
+        def root_name(e: Expr) -> Optional[str]:
+            if isinstance(e, VarRef):
+                return e.name
+            if isinstance(e, CastExpr):
+                return root_name(e.operand)
+            if isinstance(e, MemberAccess):
+                return root_name(e.base)
+            if isinstance(e, ArraySubscript):
+                return root_name(e.base)
+            return None
+
+        def walk_expr(e: Expr) -> None:
+            if isinstance(e, ArraySubscript):
+                rn = indexed_base(e.base)
+                if rn in struct_params:
+                    indexed.add(rn)
+                walk_expr(e.base)
+                walk_expr(e.index)
+            elif isinstance(e, BinaryOp):
+                if e.op in ("=", "+=", "-=", "*=", "/="):
+                    rn = root_name(e.lhs)
+                    if rn in struct_params:
+                        written.add(rn)
+                walk_expr(e.lhs)
+                walk_expr(e.rhs)
+            elif isinstance(e, UnaryOp):
+                walk_expr(e.operand)
+            elif isinstance(e, TernaryOp):
+                walk_expr(e.cond)
+                walk_expr(e.then_expr)
+                walk_expr(e.else_expr)
+            elif isinstance(e, CallExpr):
+                for a in e.args:
+                    walk_expr(a)
+            elif isinstance(e, CastExpr):
+                walk_expr(e.operand)
+            elif isinstance(e, MemberAccess):
+                walk_expr(e.base)
+            elif isinstance(e, CompoundLiteralExpr):
+                for el in e.elements:
+                    walk_expr(el)
+
+        def walk_stmt(s: Stmt) -> None:
+            if isinstance(s, BlockStmt):
+                for c in s.stmts:
+                    walk_stmt(c)
+            elif isinstance(s, VarDeclStmt) and s.init is not None:
+                walk_expr(s.init)
+            elif isinstance(s, ExprStmt):
+                walk_expr(s.expr)
+            elif isinstance(s, IfStmt):
+                walk_expr(s.cond)
+                walk_stmt(s.then_branch)
+                if s.else_branch is not None:
+                    walk_stmt(s.else_branch)
+            elif isinstance(s, ForStmt):
+                if s.init is not None:
+                    walk_stmt(s.init)
+                if s.cond is not None:
+                    walk_expr(s.cond)
+                if s.inc is not None:
+                    walk_expr(s.inc)
+                walk_stmt(s.body)
+            elif isinstance(s, (WhileStmt, DoWhileStmt)):
+                walk_expr(s.cond)
+                walk_stmt(s.body)
+            elif isinstance(s, SwitchStmt):
+                walk_expr(s.cond)
+                walk_stmt(s.body)
+            elif isinstance(s, CaseStmt):
+                walk_expr(s.value)
+                walk_stmt(s.body)
+            elif isinstance(s, DefaultStmt):
+                walk_stmt(s.body)
+            elif isinstance(s, ReturnStmt) and s.value is not None:
+                walk_expr(s.value)
+
+        walk_stmt(fn.body)
+        return indexed, written
 
     def _find_len_expr(self, fn: FunctionDef) -> str:
         for cand in _LEN_PARAM_NAMES:
@@ -892,6 +1099,7 @@ class BridgeEmitter:
 
         lines: List[str] = [f"{ret_str} ff_bridge_{fn.name}({params_str}) {{"]
         len_expr = self._find_len_expr(fn)
+        indexed_structs, written_structs = self._analyze_struct_ptr_params(fn)
 
         call_args: List[str] = []
         post_lines: List[str] = []
@@ -900,11 +1108,25 @@ class BridgeEmitter:
         for p in fn.params:
             if p.ctype.is_struct_ptr:
                 sname = p.ctype.struct_name
-                lines.append(f"    {sname} _fx_{p.name};")
-                lines.append(f"    ff_bridge_to_fixed_{sname}({p.name}, &_fx_{p.name});")
-                call_args.append(f"&_fx_{p.name}")
-                if not p.ctype.is_const:
-                    post_lines.append(f"    ff_bridge_to_orig_{sname}(&_fx_{p.name}, {p.name});")
+                if p.name in indexed_structs:
+                    lines.append(f"    int _len_{p.name} = (int)({len_expr}) > 0 ? (int)({len_expr}) : 1;")
+                    lines.append(f"    {sname} *_fx_{p.name} = ({sname} *)calloc((size_t)_len_{p.name}, sizeof({sname}));")
+                    lines.append(f"    for (int _i = 0; _i < _len_{p.name}; _i++) {{")
+                    lines.append(f"        ff_bridge_to_fixed_{sname}(&{p.name}[_i], &_fx_{p.name}[_i]);")
+                    lines.append("    }")
+                    call_args.append(f"_fx_{p.name}")
+                    if not p.ctype.is_const and p.name in written_structs:
+                        post_lines.append(f"    for (int _i = 0; _i < _len_{p.name}; _i++) {{")
+                        post_lines.append(f"        ff_bridge_log_struct_{sname}(&_fx_{p.name}[_i]);")
+                        post_lines.append(f"        ff_bridge_to_orig_{sname}(&_fx_{p.name}[_i], &{p.name}[_i]);")
+                        post_lines.append("    }")
+                    free_lines.append(f"    free(_fx_{p.name});")
+                else:
+                    lines.append(f"    {sname} _fx_{p.name};")
+                    lines.append(f"    ff_bridge_to_fixed_{sname}({p.name}, &_fx_{p.name});")
+                    call_args.append(f"&_fx_{p.name}")
+                    if not p.ctype.is_const:
+                        post_lines.append(f"    ff_bridge_to_orig_{sname}(&_fx_{p.name}, {p.name});")
             elif p.ctype.is_float_ptr:
                 q = self.plan.get_format(p.param_id)
                 lines.append(f"    int _len_{p.name} = (int)({len_expr}) > 0 ? (int)({len_expr}) : 1;")
@@ -1013,17 +1235,38 @@ class BridgeEmitter:
             ]
         )
 
+        for sdef in self._topo_structs():
+            tname = sdef.typedef_name or sdef.name
+            lines.append(f"static void ff_ref_log_struct_{tname}(const {tname} *s) {{")
+            for fld in sdef.fields:
+                if fld.ctype.is_float_scalar:
+                    lines.append(f"    ff_ref_log_val((double)s->{fld.name});")
+                elif fld.ctype.is_float_like and fld.ctype.array_size is not None:
+                    lines.append(f"    for (int _i = 0; _i < {fld.ctype.array_size}; _i++) {{")
+                    lines.append(f"        ff_ref_log_val((double)s->{fld.name}[_i]);")
+                    lines.append("    }")
+                elif fld.ctype.is_struct and fld.ctype.ptr_depth == 0 and fld.ctype.array_size is None:
+                    lines.append(f"    ff_ref_log_struct_{fld.ctype.struct_name}(&s->{fld.name});")
+            lines.append("}")
+            lines.append("")
+
         for fn in self._exported_functions():
             params_str = ", ".join(p.ctype.c_spelling(p.name) for p in fn.params) if fn.params else "void"
             ret_str = fn.return_type.c_spelling()
             lines.append(f"{ret_str} ff_bridge_{fn.name}({params_str}) {{")
             len_expr = self._find_len_expr(fn)
+            indexed_structs, written_structs = self._analyze_struct_ptr_params(fn)
             call_str = f"{fn.name}({', '.join(p.name for p in fn.params)})"
             post: List[str] = []
             for p in fn.params:
                 if p.ctype.is_float_ptr and not p.ctype.is_const:
                     post.append(f"    for (int _i = 0; _i < ((int)({len_expr}) > 0 ? (int)({len_expr}) : 1); _i++) {{")
                     post.append(f"        ff_ref_log_val((double){p.name}[_i]);")
+                    post.append("    }")
+                elif p.ctype.is_struct_ptr and not p.ctype.is_const and p.name in indexed_structs and p.name in written_structs:
+                    sname = p.ctype.struct_name
+                    post.append(f"    for (int _i = 0; _i < ((int)({len_expr}) > 0 ? (int)({len_expr}) : 1); _i++) {{")
+                    post.append(f"        ff_ref_log_struct_{sname}(&{p.name}[_i]);")
                     post.append("    }")
             if fn.return_type.is_float_scalar:
                 lines.append(f"    {ret_str} _ret = {call_str};")

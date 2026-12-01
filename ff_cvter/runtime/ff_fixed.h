@@ -97,15 +97,47 @@ FF_INLINE int64_t ff_sat64(int64_t x) {
     return x;
 }
 
+#ifdef FF_PROPAGATE_INF
+FF_INLINE int ff_inf_sign(int64_t v) {
+    if (v == INT32_MAX || v == INT64_MAX) return 1;
+    if (v == INT32_MIN || v == INT64_MIN) return -1;
+    return 0;
+}
+#endif
+
+FF_INLINE int ff_isinf_q16(int16_t x) {
+    return (x == INT16_MAX || x == INT16_MIN) ? 1 : 0;
+}
+
+FF_INLINE int ff_isinf_q32(int32_t x) {
+    return (x == INT32_MAX || x == INT32_MIN) ? 1 : 0;
+}
+
+FF_INLINE int ff_isinf_q64(int64_t x) {
+    return (x == INT64_MAX || x == INT64_MIN) ? 1 : 0;
+}
+
 FF_INLINE int16_t ff_convert_q16(int64_t v, int src_frac, int dst_frac) {
     return ff_sat16(ff_rshift_round64(v, src_frac - dst_frac));
 }
 
 FF_INLINE int32_t ff_convert_q32(int64_t v, int src_frac, int dst_frac) {
+#ifdef FF_PROPAGATE_INF
+    int inf_s = ff_inf_sign(v);
+    if (inf_s != 0) {
+        return (inf_s > 0) ? INT32_MAX : INT32_MIN;
+    }
+#endif
     return ff_sat32(ff_rshift_round64(v, src_frac - dst_frac));
 }
 
 FF_INLINE int64_t ff_convert_q64(int64_t v, int src_frac, int dst_frac) {
+#ifdef FF_PROPAGATE_INF
+    int inf_s = ff_inf_sign(v);
+    if (inf_s != 0) {
+        return (inf_s > 0) ? INT64_MAX : INT64_MIN;
+    }
+#endif
     return ff_rshift_round64(v, src_frac - dst_frac);
 }
 
@@ -177,6 +209,14 @@ FF_INLINE double ff_to_float(int64_t v, int frac) {
 
 /* Arithmetic primitives: inputs in fa, fb; output in f_out */
 FF_INLINE int64_t ff_add_q64(int64_t a, int fa, int64_t b, int fb, int f_out) {
+#ifdef FF_PROPAGATE_INF
+    int sa_inf = ff_inf_sign(a);
+    int sb_inf = ff_inf_sign(b);
+    if (sa_inf != 0 || sb_inf != 0) {
+        int s = (sa_inf != 0) ? sa_inf : sb_inf;
+        return (s > 0) ? INT64_MAX : INT64_MIN;
+    }
+#endif
     int common = (fa > fb) ? fa : fb;
     if (f_out > common) {
         common = f_out;
@@ -197,6 +237,14 @@ FF_INLINE int64_t ff_add_q64(int64_t a, int fa, int64_t b, int fb, int f_out) {
 }
 
 FF_INLINE int32_t ff_add_q32(int64_t a, int fa, int64_t b, int fb, int f_out) {
+#ifdef FF_PROPAGATE_INF
+    int sa_inf = ff_inf_sign(a);
+    int sb_inf = ff_inf_sign(b);
+    if (sa_inf != 0 || sb_inf != 0) {
+        int s = (sa_inf != 0) ? sa_inf : sb_inf;
+        return (s > 0) ? INT32_MAX : INT32_MIN;
+    }
+#endif
     int common = (fa > fb) ? fa : fb;
     if (common - fa > 30 || common - fb > 30) {
         common = (fa < fb) ? fa + 15 : fb + 15;
@@ -211,6 +259,12 @@ FF_INLINE int16_t ff_add_q16(int64_t a, int fa, int64_t b, int fb, int f_out) {
 }
 
 FF_INLINE int64_t ff_sub_q64(int64_t a, int fa, int64_t b, int fb, int f_out) {
+#ifdef FF_PROPAGATE_INF
+    int sa_inf = ff_inf_sign(a);
+    int sb_inf = ff_inf_sign(b);
+    if (sa_inf != 0) return (sa_inf > 0) ? INT64_MAX : INT64_MIN;
+    if (sb_inf != 0) return (sb_inf > 0) ? INT64_MIN : INT64_MAX;
+#endif
     int common = (fa > fb) ? fa : fb;
     if (f_out > common) {
         common = f_out;
@@ -231,6 +285,12 @@ FF_INLINE int64_t ff_sub_q64(int64_t a, int fa, int64_t b, int fb, int f_out) {
 }
 
 FF_INLINE int32_t ff_sub_q32(int64_t a, int fa, int64_t b, int fb, int f_out) {
+#ifdef FF_PROPAGATE_INF
+    int sa_inf = ff_inf_sign(a);
+    int sb_inf = ff_inf_sign(b);
+    if (sa_inf != 0) return (sa_inf > 0) ? INT32_MAX : INT32_MIN;
+    if (sb_inf != 0) return (sb_inf > 0) ? INT32_MIN : INT32_MAX;
+#endif
     int common = (fa > fb) ? fa : fb;
     if (common - fa > 30 || common - fb > 30) {
         common = (fa < fb) ? fa + 15 : fb + 15;
@@ -245,6 +305,12 @@ FF_INLINE int16_t ff_sub_q16(int64_t a, int fa, int64_t b, int fb, int f_out) {
 }
 
 FF_INLINE int64_t ff_mul_q64(int64_t a, int fa, int64_t b, int fb, int f_out) {
+#ifdef FF_PROPAGATE_INF
+    if (ff_inf_sign(a) != 0 || ff_inf_sign(b) != 0) {
+        if (a == 0 || b == 0) return 0;
+        return ((a < 0) ^ (b < 0)) ? INT64_MIN : INT64_MAX;
+    }
+#endif
 #if defined(__SIZEOF_INT128__)
     __int128 prod = (__int128)a * (__int128)b;
     int shift = (fa + fb) - f_out;
@@ -283,6 +349,12 @@ FF_INLINE int64_t ff_mul_q64(int64_t a, int fa, int64_t b, int fb, int f_out) {
 }
 
 FF_INLINE int32_t ff_mul_q32(int64_t a, int fa, int64_t b, int fb, int f_out) {
+#ifdef FF_PROPAGATE_INF
+    if (ff_inf_sign(a) != 0 || ff_inf_sign(b) != 0) {
+        if (a == 0 || b == 0) return 0;
+        return ((a < 0) ^ (b < 0)) ? INT32_MIN : INT32_MAX;
+    }
+#endif
 #if defined(__SIZEOF_INT128__)
     return ff_sat32(ff_mul_q64(a, fa, b, fb, f_out));
 #else
@@ -336,10 +408,26 @@ FF_INLINE int64_t ff_div_q64(int64_t a, int fa, int64_t b, int fb, int f_out) {
 }
 
 FF_INLINE int32_t ff_div_q32(int64_t a, int fa, int64_t b, int fb, int f_out) {
+    if (b == 0) {
+        ff_record_overflow();
+        return (a >= 0) ? INT32_MAX : INT32_MIN;
+    }
+#ifdef FF_PROPAGATE_INF
+    if (ff_inf_sign(a) != 0) {
+        return ((a < 0) ^ (b < 0)) ? INT32_MIN : INT32_MAX;
+    }
+    if (ff_inf_sign(b) != 0) {
+        return 0;
+    }
+#endif
     return ff_sat32(ff_div_q64(a, fa, b, fb, f_out));
 }
 
 FF_INLINE int16_t ff_div_q16(int64_t a, int fa, int64_t b, int fb, int f_out) {
+    if (b == 0) {
+        ff_record_overflow();
+        return (a >= 0) ? INT16_MAX : INT16_MIN;
+    }
     return ff_sat16(ff_div_q64(a, fa, b, fb, f_out));
 }
 

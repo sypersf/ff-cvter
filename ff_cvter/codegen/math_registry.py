@@ -76,6 +76,23 @@ def _emit_pow(args: List[Tuple[str, QFormat]], out_q: QFormat) -> str:
     return _wrap_q16_if_needed(call, out_q)
 
 
+def _emit_atan2(args: List[Tuple[str, QFormat]], out_q: QFormat) -> str:
+    y_code, y_q = args[0]
+    x_code, x_q = args[1]
+    call = f"ff_atan2_q32((int64_t)({y_code}), {y_q.frac}, (int64_t)({x_code}), {x_q.frac}, {out_q.frac})"
+    return _wrap_q16_if_needed(call, out_q)
+
+
+def _emit_always_zero(args: List[Tuple[str, QFormat]], out_q: QFormat) -> str:
+    return "0"
+
+
+def _emit_isinf(args: List[Tuple[str, QFormat]], out_q: QFormat) -> str:
+    a_code, a_q = args[0]
+    bits = a_q.bits if a_q.bits in (16, 32, 64) else 32
+    return f"ff_isinf_q{bits}({a_code})"
+
+
 DEFAULT_MATH_REGISTRY = MathRegistry()
 DEFAULT_MATH_REGISTRY.register(MathSpec(("fabsf", "fabs"), _make_fabs()))
 DEFAULT_MATH_REGISTRY.register(MathSpec(("fmaxf", "fmax"), _make_binary_minmax("ff_fmax_q32", "ff_fmax_q16")))
@@ -90,3 +107,33 @@ DEFAULT_MATH_REGISTRY.register(MathSpec(("powf", "pow"), _emit_pow))
 DEFAULT_MATH_REGISTRY.register(MathSpec(("sinf", "sin"), _make_unary_q32("ff_sin_q32")))
 DEFAULT_MATH_REGISTRY.register(MathSpec(("cosf", "cos"), _make_unary_q32("ff_cos_q32")))
 DEFAULT_MATH_REGISTRY.register(MathSpec(("tanhf", "tanh"), _make_unary_q32("ff_tanh_q32")))
+DEFAULT_MATH_REGISTRY.register(MathSpec(("asinf", "asin"), _make_unary_q32("ff_asin_q32")))
+DEFAULT_MATH_REGISTRY.register(MathSpec(("acosf", "acos"), _make_unary_q32("ff_acos_q32")))
+DEFAULT_MATH_REGISTRY.register(MathSpec(("atanf", "atan"), _make_unary_q32("ff_atan_q32")))
+DEFAULT_MATH_REGISTRY.register(MathSpec(("atan2f", "atan2"), _emit_atan2))
+DEFAULT_MATH_REGISTRY.register(MathSpec(("floorf", "floor"), _make_unary_q32("ff_floor_q32")))
+DEFAULT_MATH_REGISTRY.register(MathSpec(("ceilf", "ceil"), _make_unary_q32("ff_ceil_q32")))
+DEFAULT_MATH_REGISTRY.register(
+    MathSpec(
+        (
+            "isnan",
+            "__builtin_isnan",
+            "__inline_isnanf",
+            "__inline_isnand",
+            "__inline_isnanl",
+        ),
+        _emit_always_zero,
+    )
+)
+DEFAULT_MATH_REGISTRY.register(
+    MathSpec(
+        (
+            "isinf",
+            "__builtin_isinf",
+            "__inline_isinff",
+            "__inline_isinfd",
+            "__inline_isinfl",
+        ),
+        _emit_isinf,
+    )
+)

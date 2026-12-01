@@ -92,6 +92,17 @@ class InitListExpr(Expr):
     elements: List[Expr] = field(default_factory=list)
 
 
+@dataclass
+class CompoundLiteralExpr(Expr):
+    elements: List[Expr] = field(default_factory=list)
+
+
+@dataclass
+class SizeofExpr(Expr):
+    arg_type: Optional[CType] = None
+    arg_expr: Optional[Expr] = None
+
+
 # ---------- Statements ----------
 
 
@@ -152,6 +163,29 @@ class BreakStmt(Stmt):
 @dataclass
 class ContinueStmt(Stmt):
     pass
+
+
+@dataclass
+class DoWhileStmt(Stmt):
+    cond: Expr = field(default_factory=lambda: Expr("", CType("int")))
+    body: Stmt = field(default_factory=BlockStmt)
+
+
+@dataclass
+class SwitchStmt(Stmt):
+    cond: Expr = field(default_factory=lambda: Expr("", CType("int")))
+    body: Stmt = field(default_factory=BlockStmt)
+
+
+@dataclass
+class CaseStmt(Stmt):
+    value: Expr = field(default_factory=lambda: IntLit("", CType("int"), value=0))
+    body: Stmt = field(default_factory=BlockStmt)
+
+
+@dataclass
+class DefaultStmt(Stmt):
+    body: Stmt = field(default_factory=BlockStmt)
 
 
 @dataclass
@@ -246,6 +280,7 @@ class HeaderUnit:
     path: str
     includes: List[str] = field(default_factory=list)
     macros: List[str] = field(default_factory=list)
+    pointer_typedefs: List[tuple] = field(default_factory=list)  # list of (alias_name, CType)
 
 
 @dataclass
@@ -267,3 +302,57 @@ class ProjectIR:
     headers: Dict[str, HeaderUnit] = field(default_factory=dict)
     units: Dict[str, TranslationUnit] = field(default_factory=dict)
     call_graph: Dict[str, Set[str]] = field(default_factory=dict)
+
+
+def has_nan_inf_guards(project: ProjectIR) -> bool:
+    """Return True if any function inspects NaN/Inf via isnan/isinf/isfinite."""
+
+    def walk_expr(e: Optional[Expr]) -> bool:
+        if e is None:
+            return False
+        if isinstance(e, CallExpr):
+            if any(k in e.callee for k in ("isnan", "isinf", "isfinite")):
+                return True
+            return any(walk_expr(a) for a in e.args)
+        if isinstance(e, BinaryOp):
+            return walk_expr(e.lhs) or walk_expr(e.rhs)
+        if isinstance(e, UnaryOp):
+            return walk_expr(e.operand)
+        if isinstance(e, TernaryOp):
+            return walk_expr(e.cond) or walk_expr(e.then_expr) or walk_expr(e.else_expr)
+        if isinstance(e, (CastExpr, MemberAccess)):
+            return walk_expr(e.operand if isinstance(e, CastExpr) else e.base)
+        if isinstance(e, ArraySubscript):
+            return walk_expr(e.base) or walk_expr(e.index)
+        if isinstance(e, CompoundLiteralExpr):
+            return any(walk_expr(el) for el in e.elements)
+        return False
+
+    def walk_stmt(s: Optional[Stmt]) -> bool:
+        if s is None:
+            return False
+        if isinstance(s, BlockStmt):
+            return any(walk_stmt(c) for c in s.stmts)
+        if isinstance(s, VarDeclStmt):
+            return walk_expr(s.init)
+        if isinstance(s, ExprStmt):
+            return walk_expr(s.expr)
+        if isinstance(s, IfStmt):
+            return walk_expr(s.cond) or walk_stmt(s.then_branch) or walk_stmt(s.else_branch)
+        if isinstance(s, ForStmt):
+            return walk_stmt(s.init) or walk_expr(s.cond) or walk_expr(s.inc) or walk_stmt(s.body)
+        if isinstance(s, (WhileStmt, DoWhileStmt)):
+            return walk_expr(s.cond) or walk_stmt(s.body)
+        if isinstance(s, SwitchStmt):
+            return walk_expr(s.cond) or walk_stmt(s.body)
+        if isinstance(s, (CaseStmt, DefaultStmt)):
+            return walk_stmt(s.body)
+        if isinstance(s, ReturnStmt):
+            return walk_expr(s.value)
+        return False
+
+    return any(
+        walk_stmt(fn.body)
+        for fn in project.functions.values()
+        if fn.body is not None
+    )
